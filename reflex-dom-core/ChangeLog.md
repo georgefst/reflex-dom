@@ -1,5 +1,15 @@
 # Revision history for reflex-dom-core
 
+## Unreleased
+* *Breaking change*: `runHydrationWidgetWithHeadAndBody`,
+  `runHydrationWidgetWithHeadAndBodyWithFailure` and
+  `runImmediateWidgetWithHeadAndBody` now return a `RunningApp` rather than
+  `()`, and `processAsyncEvents` returns one rather than `()`. `stopApp` retires
+  a `RunningApp`, stopping it from servicing further asynchronous events. This
+  makes it possible to re-run an application in a page that already has one --
+  which is what every `:r` does in a wasm GHCi browser-mode session. Existing
+  callers only need `void`.
+
 ## 0.8.1.4
 * Support hashable 1.5 in JS backend
 
