@@ -78,7 +78,7 @@ mainHydrationWidgetWithSwitchoverAction' = mainHydrationWidgetWithSwitchoverActi
 -- | Warning: `mainHydrationWidgetWithSwitchoverActionWithFaiilure'` is provided only as performance tweak. It is expected to disappear in future releases.
 mainHydrationWidgetWithSwitchoverActionWithFailure' :: IO () -> JSM () -> HydrationWidget () () -> HydrationWidget () () -> JSM ()
 mainHydrationWidgetWithSwitchoverActionWithFailure' onFailure switchoverAction head' body = do
-  runHydrationWidgetWithHeadAndBodyWithFailure onFailure switchoverAction $ \appendHead appendBody -> do
+  void $ runHydrationWidgetWithHeadAndBodyWithFailure onFailure switchoverAction $ \appendHead appendBody -> do
     appendHead head'
     appendBody body
 
@@ -143,7 +143,7 @@ runHydrationWidgetWithHeadAndBody
       -> (forall c. HydrationWidget () c -> FloatingWidget () c) -- "Append to body" --TODO: test invoking this more than once
       -> FloatingWidget () ()
      )
-  -> JSM ()
+  -> JSM RunningApp
 runHydrationWidgetWithHeadAndBody = runHydrationWidgetWithHeadAndBodyWithFailure (pure ())
 
 {-# INLINABLE runHydrationWidgetWithHeadAndBodyWithFailure #-}
@@ -154,7 +154,7 @@ runHydrationWidgetWithHeadAndBodyWithFailure
       -> (forall c. HydrationWidget () c -> FloatingWidget () c) -- "Append to body" --TODO: test invoking this more than once
       -> FloatingWidget () ()
      )
-  -> JSM ()
+  -> JSM RunningApp
 runHydrationWidgetWithHeadAndBodyWithFailure onFailure switchoverAction app = withJSContextSingletonMono $ \jsSing -> do
   globalDoc <- currentDocumentUnchecked
   headElement <- getHeadUnchecked globalDoc
@@ -247,7 +247,7 @@ runImmediateWidgetWithHeadAndBody
       -> (forall c. Widget () c -> FloatingWidget () c) -- "Append to body"
       -> FloatingWidget () ()
      )
-  -> JSM ()
+  -> JSM RunningApp
 runImmediateWidgetWithHeadAndBody app = withJSContextSingletonMono $ \jsSing -> do
   globalDoc <- currentDocumentUnchecked
   headElement <- getHeadUnchecked globalDoc
@@ -278,7 +278,7 @@ runImmediateWidgetWithHeadAndBody app = withJSContextSingletonMono $ \jsSing -> 
 
 -- | Warning: `mainWidgetWithHead'` is provided only as performance tweak. It is expected to disappear in future releases.
 mainWidgetWithHead' :: (a -> Widget () b, b -> Widget () a) -> JSM ()
-mainWidgetWithHead' (h, b) = runImmediateWidgetWithHeadAndBody $ \appendHead appendBody -> do
+mainWidgetWithHead' (h, b) = void $ runImmediateWidgetWithHeadAndBody $ \appendHead appendBody -> do
   rec hOut <- appendHead $ h bOut
       bOut <- appendBody $ b hOut
   pure ()
@@ -310,7 +310,7 @@ attachWidget' rootElement jsSing w = do
     a <- runWithJSContextSingleton (runPostBuildT (runHydrationDomBuilderT w builderEnv events) postBuild) jsSing
     return ((a, events), postBuildTriggerRef)
   replaceElementContents rootElement df
-  liftIO $ processAsyncEvents events fc
+  _ <- liftIO $ processAsyncEvents events fc
   return (a, fc)
 
 type EventChannel = Chan [DSum (EventTriggerRef DomTimeline) TriggerInvocation]
@@ -331,8 +331,39 @@ attachImmediateWidget w = do
     forM_ mPostBuildTrigger $ \postBuildTrigger -> fire [postBuildTrigger :=> Identity ()] $ return ()
     return (result, fc)
 
-processAsyncEvents :: EventChannel -> FireCommand DomTimeline DomHost -> IO ()
-processAsyncEvents events (FireCommand fire) = void $ forkIO $ forever $ do
+-- | A handle to a running reflex-dom application, returned by the @run*@ entry
+-- points below.
+--
+-- A reflex-dom application is started by a 'JSM' action that returns once the
+-- initial DOM is in place, leaving a thread behind to service asynchronous
+-- events. Historically nothing could stop that thread, because in a browser
+-- nothing needed to: the page outlives the application, and the application
+-- ends when the page is discarded.
+--
+-- A wasm GHCi session breaks that assumption. There the page outlives the
+-- /application/: every @:r@ re-runs @main@ against the same document, so
+-- without a way to retire the previous run its network keeps reacting -- timers
+-- still fire, in-flight requests still land, and its DOM mutations race the new
+-- run's. A caller that re-runs an application in the same page should therefore
+-- 'stopApp' the previous run first.
+newtype RunningApp = RunningApp
+  { _runningApp_asyncEventThread :: ThreadId
+  }
+
+-- | Retire a running application: stop servicing its asynchronous events.
+--
+-- This stops the network reacting to anything further. It does not undo what the
+-- application already did to the document -- callers that re-run an application
+-- in the same page are expected to replace the DOM themselves, which
+-- 'runImmediateWidgetWithHeadAndBody' does anyway. Threads forked by
+-- 'TriggerEventT' (@performEventAsync@, @delay@, ...) also outlive this; they
+-- write into a channel nobody reads any more, so they are inert but not
+-- collected.
+stopApp :: RunningApp -> IO ()
+stopApp = killThread . _runningApp_asyncEventThread
+
+processAsyncEvents :: EventChannel -> FireCommand DomTimeline DomHost -> IO RunningApp
+processAsyncEvents events (FireCommand fire) = fmap RunningApp $ forkIO $ forever $ do
   ers <- readChan events
   _ <- runDomHost $ do
     mes <- liftIO $ forM ers $ \(EventTriggerRef er :=> TriggerInvocation a _) -> do
